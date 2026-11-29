@@ -1,0 +1,3 @@
+# IoT Threat Model — Home Wi-Fi Router
+
+I chose the Wi-Fi router in my home. The main assets I want to protect are the Wi-Fi password, access to my home network, and the personal devices connected to it. A realistic threat is someone nearby trying to gain unauthorized Wi-Fi access, or a remote attacker exploiting an outdated router vulnerability. This could allow unwanted network access or disrupt the internet connection. To reduce these risks, I would use a strong Wi-Fi password, change the default administrator password, keep the router firmware updated, disable WPS if available, and use WPA2-AES or WPA3 security. I think these protections are reasonable for a home router because they improve security without requiring expensive hardware or complicated configuration.
