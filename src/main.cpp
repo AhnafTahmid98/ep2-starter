@@ -1,104 +1,94 @@
 /*
- * Session 4 — run YOUR trained model on the board.
+ * Session 6 — run a person / no-person model on the board, and time it.
  * --------------------------------------------------------------------------
  * PREREQUISITE (do this first, or it will NOT compile — that's expected):
- *   1. In Edge Impulse: Deployment -> "Arduino library" -> EON + int8 -> Build.
+ *   1. In Edge Impulse: Deployment -> "Arduino library" -> TensorFlow Lite
+ *      + Quantized (int8) -> Build.
  *   2. Unzip the downloaded .zip into the lib/ folder of this project.
  *   3. Change the #include below to match the header the zip created
- *      (look in lib/<your-project>/  -> it ends in _inferencing.h).
+ *      (look in lib/<your-project>_inferencing/ -> it ends in _inferencing.h).
+ *   4. In platformio.ini, add this line under build_flags:
+ *          -D EI_CLASSIFIER_TFLITE_ENABLE_ESP_NN=0
+ *      It switches off the ESP32-S3's fast vision kernels (ESP-NN). They are
+ *      much faster, but they need more memory than Edge Impulse plans for, so
+ *      with them on only some image sizes fit. Off, all three sizes run and
+ *      you can compare them fairly. Turning them back on is extra practice.
  *
- * This is the honest shape of on-device ML:
- *   read the sensor -> fill a window -> run the model -> act on the result.
- * No web server, no network — just the sensor and the model.
+ * No camera: two photos are baked into include/test_images.h as arrays of
+ * pixels (one with a person, one of the same room empty). The model cannot
+ * tell the difference — it does the same arithmetic and takes just as long.
+ *
+ * Retrained at another image size (48 or 160 px)? Nothing to change here:
+ * the sketch picks the matching test image from the model's own settings.
  */
 #include <Arduino.h>
-#include <Adafruit_MPU6050.h>
-#include <Wire.h>
+#include "test_images.h"
 
 // 👇 CHANGE THIS to your Edge Impulse project's header:
-#include <EP2_Gesture_Recognition_inferencing.h>
+#include <Person_Detection_inferencing.h>
 
-Adafruit_MPU6050 mpu;
+// Pick the test images that match the model's input size.
+#if EI_CLASSIFIER_INPUT_WIDTH == 48
+  #define PERSON_IMAGE person_48
+  #define EMPTY_IMAGE  empty_48
+#elif EI_CLASSIFIER_INPUT_WIDTH == 96
+  #define PERSON_IMAGE person_96
+  #define EMPTY_IMAGE  empty_96
+#elif EI_CLASSIFIER_INPUT_WIDTH == 160
+  #define PERSON_IMAGE person_160
+  #define EMPTY_IMAGE  empty_160
+#else
+  #error "test_images.h has 48, 96 and 160 px only. Regenerate it with tools/image_to_header.py"
+#endif
 
-float buffer[EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE];   // the window — allocated once
-int   i = 0;                                        // fill position
+static const uint8_t *current_image = nullptr;
 
-void act_on(ei_impulse_result_t &result) {
-  // Pick the highest-confidence class.
-  int   best = 0;
-  float best_val = 0.0f;
+// The model asks for pixels in chunks. Each pixel goes in as ONE number with
+// red, green and blue packed together: 0xRRGGBB. That is the format Edge Impulse
+// shows as "raw features" on the Image page.
+static int get_pixels(size_t offset, size_t length, float *out) {
+  for (size_t i = 0; i < length; i++) {
+    size_t p = (offset + i) * 3;                       // 3 bytes per pixel: r, g, b
+    out[i] = (float)((current_image[p] << 16) | (current_image[p + 1] << 8) | current_image[p + 2]);
+  }
+  return 0;
+}
+
+void classify(const char *name, const uint8_t *image) {
+  current_image = image;
+
+  signal_t signal;
+  signal.total_length = EI_CLASSIFIER_INPUT_WIDTH * EI_CLASSIFIER_INPUT_HEIGHT;
+  signal.get_data = &get_pixels;
+
+  ei_impulse_result_t result;
+  unsigned long t0 = millis();
+  EI_IMPULSE_ERROR err = run_classifier(&signal, &result, false);
+  unsigned long ms = millis() - t0;                    // how long did ONE image take?
+
+  if (err != EI_IMPULSE_OK) {                          // e.g. not enough memory for this size
+    Serial.printf("%-7s run_classifier failed (error %d) after %lu ms\n", name, err, ms);
+    return;
+  }
+
+  Serial.printf("%-7s", name);
   for (int k = 0; k < EI_CLASSIFIER_LABEL_COUNT; k++) {
-    if (result.classification[k].value > best_val) {
-      best_val = result.classification[k].value;
-      best = k;
-    }
+    Serial.printf("  %s %.2f", result.classification[k].label, result.classification[k].value);
   }
-  // Your threshold is a DECISION, not a default. Pick it for the error that
-  // hurts your project more (a missed event vs a false trigger).
-  if (best_val > 0.60f) {
-    Serial.printf(">> %s (%.0f%%)\n", result.classification[best].label, best_val * 100);
-    // TODO: your action here — light the RGB LED, move a servo, send a message.
-  }
+  Serial.printf("  | %lu ms (%.1f FPS)\n", ms, 1000.0 / ms);
 }
 
 void setup() {
   Serial.begin(115200);
-  delay(300);
-  Wire.begin(8, 9);
-  if (!mpu.begin()) { Serial.println("MPU not found"); while (true) delay(1000); }
-  mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
+  delay(1500);
+  Serial.printf("\nModel input: %d x %d px\n", EI_CLASSIFIER_INPUT_WIDTH, EI_CLASSIFIER_INPUT_HEIGHT);
+  Serial.printf("PSRAM: %u bytes  (0 = switched off, see the session-6 slide)\n", (unsigned)ESP.getPsramSize());
+  Serial.printf("Free internal RAM: %u bytes\n\n", (unsigned)ESP.getFreeHeap());
 }
 
 void loop() {
-  static uint32_t next_sample_us = micros();
-
-  const uint32_t period_us =
-      (uint32_t)(EI_CLASSIFIER_INTERVAL_MS * 1000.0f);
-
-  while ((int32_t)(micros() - next_sample_us) < 0) {
-    delayMicroseconds(100);
-  }
-
-  next_sample_us += period_us;
-
-  static uint32_t window_start_ms = 0;
-
-  if (i == 0) {
-    window_start_ms = millis();
-  }
-
-  sensors_event_t a, g, t;
-
-  mpu.getEvent(&a, &g, &t);
-  buffer[i++] = a.acceleration.x;
-  buffer[i++] = a.acceleration.y;
-  buffer[i++] = a.acceleration.z;
-
-  if (i >= EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE) {
-    uint32_t capture_ms = millis() - window_start_ms;
-
-    Serial.printf("Window capture: %lu ms\n",
-                  (unsigned long)capture_ms);
-
-    signal_t signal;
-    numpy::signal_from_buffer(buffer, EI_CLASSIFIER_DSP_INPUT_FRAME_SIZE, &signal);
-
-    ei_impulse_result_t result;
-
-    uint32_t start = millis();
-
-    EI_IMPULSE_ERROR err = run_classifier(&signal, &result, false);
-
-    uint32_t inference_ms = millis() - start;
-
-    if (err != EI_IMPULSE_OK) {
-      Serial.printf("Classifier error: %d\n", (int)err);
-    } else {
-      Serial.printf("Inference time: %lu ms\n",
-                    (unsigned long)inference_ms);
-      act_on(result);
-    }
-    i = 0;
-  }
-
+  classify("person", PERSON_IMAGE);
+  classify("empty", EMPTY_IMAGE);
+  Serial.println();
+  delay(2000);
 }
